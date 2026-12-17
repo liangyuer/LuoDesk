@@ -18,3 +18,6 @@ tokio = { version = "1", features = ["full"] }
 qrcode = "0.14"
 luodesk-protocol = { path = "../../../crates/luodesk-protocol" }
 luodesk-server = { path = "../../../crates/luodesk-server" }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.58", features = ["Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_Foundation"] }

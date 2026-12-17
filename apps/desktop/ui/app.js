@@ -175,6 +175,24 @@ function renderDevices(devices) {
   });
 }
 
+function renderMusic(music) {
+  const card = $("music-card");
+  const local = music.sourceApp === "cloudmusic.exe (local)";
+  if (!music.connected) {
+    card.textContent = local
+      ? "已检测到网易云音乐，等待播放曲目。"
+      : "未检测到网易云音乐，请启动客户端并播放歌曲。";
+    return;
+  }
+  const title = document.createElement("strong");
+  title.textContent = music.title || (music.songId ? `歌曲 ${music.songId}` : "未知曲目");
+  const detail = document.createElement("div");
+  detail.className = "muted";
+  const source = local ? "本地播放日志 · 网易云原生控制" : "Windows SMTC";
+  detail.textContent = `来源: ${source} · 状态: ${music.playbackState} · 歌词行: ${music.lyrics?.lines?.length || 0}`;
+  card.replaceChildren(title, ` — ${music.artist || "未知歌手"}`, detail);
+}
+
 async function pollState() {
   try {
     if (isTauri) {
@@ -202,11 +220,7 @@ async function pollState() {
       renderDevices(status.devices || []);
       renderAgents(status.snapshot?.agents || []);
       const music = status.snapshot?.music;
-      if (music) {
-        $("music-card").innerHTML = music.connected
-          ? `<strong>${music.title || "未知曲目"}</strong> — ${music.artist || "未知歌手"}<div class="muted">来源: ${music.sourceApp || "SMTC"} · 状态: ${music.playbackState} · 歌词行: ${music.lyrics?.lines?.length || 0}</div>`
-          : `<span class="muted">未检测到活跃的网易云音乐 SMTC 播放会话（打开网易云播放后自动同步）</span>`;
-      }
+      if (music) renderMusic(music);
       const metrics = status.snapshot?.system;
       if (metrics) {
         $("m-cpu").textContent = `${metrics.cpuUsagePercent.toFixed(1)}%`;
@@ -302,8 +316,19 @@ $("chk-autostart").addEventListener("change", async (e) => {
   }
 });
 
-$("btn-open-pwa").addEventListener("click", () => {
-  window.open(apiBase(), "_blank");
+$("btn-open-pwa").addEventListener("click", async () => {
+  const message = $("preview-status");
+  message.hidden = false;
+  try {
+    const url = isTauri ? await tauriInvoke("open_tablet_preview") : apiBase();
+    if (!isTauri && !window.open(url, "_blank")) {
+      throw new Error(`弹窗被拦截，请手动打开 ${url}`);
+    }
+    message.textContent = `已请求浏览器打开 ${url}`;
+  } catch (err) {
+    message.textContent = `预览失败：${err.message || err}`;
+    pushLog(message.textContent);
+  }
 });
 
 $("btn-copy-diag").addEventListener("click", async () => {

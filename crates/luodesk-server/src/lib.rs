@@ -414,7 +414,7 @@ async fn session_detail(
     State(s): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<SessionDetailResponse>> {
-    s.registry.load_session_history(&id).await;
+    s.registry.load_session_history(&id).await?;
     Ok(Json(s.store.detail(&id)?))
 }
 async fn send_message(

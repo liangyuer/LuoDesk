@@ -245,6 +245,12 @@ impl ElogWatcher {
         self.pending_seek = Some((now_ms, pos_ms.max(0)));
     }
 
+    /// Log timestamps can be rounded down to a whole second.
+    pub fn belongs_to_player(&self, started_ms: i64) -> bool {
+        self.anchor
+            .is_some_and(|(stamp, _)| stamp.saturating_add(999) >= started_ms)
+    }
+
     pub fn snapshot(&mut self, now_ms: i64) -> Option<ElogSnapshot> {
         self.anchor?;
         let mut position_ms = self.position(now_ms);
@@ -639,6 +645,15 @@ mod tests {
     }
     fn pos(w: &mut ElogWatcher, offset: i64) -> i64 {
         w.snapshot(base() + offset).unwrap().position_ms
+    }
+
+    #[test]
+    fn previous_player_log_is_not_a_live_session() {
+        let mut watcher = ElogWatcher::default();
+        assert!(!watcher.belongs_to_player(base()));
+        watcher.apply_line(&start(1, 42), base() + 1000);
+        assert!(watcher.belongs_to_player(base() + 1500));
+        assert!(!watcher.belongs_to_player(base() + 2000));
     }
 
     #[test]

@@ -3,7 +3,7 @@ use luodesk_protocol::*;
 use luodesk_security::{internal, now_ms};
 use luodesk_storage::{ApprovalAudit, Storage};
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, HashSet, VecDeque},
     sync::{Arc, Mutex, RwLock},
 };
 use tokio::sync::{Mutex as AsyncMutex, broadcast};
@@ -96,7 +96,7 @@ impl StateStore {
     }
     pub fn snapshot(&self) -> StateSnapshot {
         let s = self.inner.read().expect("state lock");
-        let sessions: Vec<_> = s
+        let mut sessions: Vec<_> = s
             .sessions
             .values()
             .map(|detail| {
@@ -112,6 +112,8 @@ impl StateStore {
                 session
             })
             .collect();
+        // Both tablet clients use the first session when an agent is selected.
+        sessions.sort_by_key(|s| std::cmp::Reverse(s.updated_at_ms));
         let agents = s
             .agents
             .values()
@@ -180,6 +182,32 @@ impl StateStore {
                 approvals: vec![],
             });
     }
+    // A history read must not replay old messages as new WebSocket activity,
+    // advance the session timestamp, or overwrite live items received mid-read.
+    pub fn merge_history(
+        &self,
+        id: &str,
+        messages: Vec<ChatMessage>,
+        tools: Vec<ToolExecutionRecord>,
+    ) -> ApiResult<()> {
+        let mut state = self.inner.write().expect("state lock");
+        let detail = state
+            .sessions
+            .get_mut(id)
+            .ok_or_else(|| ApiError::new(ErrorCode::NotFound, "session not found"))?;
+        let mut seen: HashSet<_> = detail.messages.iter().map(|m| m.id.clone()).collect();
+        detail
+            .messages
+            .extend(messages.into_iter().filter(|m| seen.insert(m.id.clone())));
+        detail.messages.sort_by_key(|m| m.created_at_ms);
+        let mut seen: HashSet<_> = detail.tools.iter().map(|t| t.id.clone()).collect();
+        detail
+            .tools
+            .extend(tools.into_iter().filter(|t| seen.insert(t.id.clone())));
+        detail.tools.sort_by_key(|t| t.started_at_ms);
+        Ok(())
+    }
+
     pub fn detail(&self, id: &str) -> ApiResult<SessionDetail> {
         let s = self.inner.read().expect("state lock");
         let mut d = s

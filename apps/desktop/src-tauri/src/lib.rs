@@ -240,6 +240,59 @@ async fn get_desktop_status(state: State<'_, DesktopState>) -> Result<DesktopSta
 }
 
 #[tauri::command]
+async fn open_tablet_preview(state: State<'_, DesktopState>) -> Result<String, String> {
+    let url = {
+        let inner = state.inner.lock().await;
+        let handle = inner.handle.as_ref().ok_or("请先启动本地服务")?;
+        if !inner
+            .static_dir
+            .as_ref()
+            .is_some_and(|dir| dir.join("index.html").is_file())
+        {
+            return Err("未找到平板网页，请检查程序旁的 tablet-web 目录".into());
+        }
+        format!("http://127.0.0.1:{}/", handle.address.port())
+    };
+    #[cfg(windows)]
+    {
+        use windows::{
+            Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL},
+            core::{HSTRING, w},
+        };
+        let result = unsafe {
+            ShellExecuteW(
+                None,
+                w!("open"),
+                &HSTRING::from(url.as_str()),
+                None,
+                None,
+                SW_SHOWNORMAL,
+            )
+        };
+        if result.0 as isize <= 32 {
+            return Err(format!(
+                "默认浏览器启动失败（{}），请手动打开 {url}",
+                result.0 as isize
+            ));
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let opener = if cfg!(target_os = "macos") {
+            "open"
+        } else {
+            "xdg-open"
+        };
+        Command::new(opener)
+            .arg(&url)
+            .spawn()
+            .map_err(|e| format!("{e}，请手动打开 {url}"))?;
+    }
+    state.log(format!("已请求默认浏览器打开 {url}"));
+    Ok(url)
+}
+
+#[tauri::command]
 async fn create_pairing_session(
     state: State<'_, DesktopState>,
 ) -> Result<PairingWithQrResponse, String> {
@@ -484,6 +537,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_desktop_status,
+            open_tablet_preview,
             create_pairing_session,
             bind_usb_adb,
             revoke_device,

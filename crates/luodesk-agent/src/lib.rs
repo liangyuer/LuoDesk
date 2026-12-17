@@ -122,12 +122,14 @@ impl AgentRegistry {
         let adapter = self.capability(&p.agent_id, |c| c.approvals)?;
         adapter.resolve_approval(a, p).await
     }
-    pub async fn load_session_history(&self, id: &str) {
-        let Ok(detail) = self.state.detail(id) else {
-            return;
-        };
-        if let Ok(adapter) = self.get(&detail.session.agent_id) {
-            let _ = adapter.load_session_history(id).await;
+    pub async fn load_session_history(&self, id: &str) -> ApiResult<()> {
+        let detail = self.state.detail(id)?;
+        if let Ok(adapter) = self.get(&detail.session.agent_id)
+            && let Err(error) = adapter.load_session_history(id).await
+            && detail.messages.is_empty()
+        {
+            return Err(error);
         }
+        Ok(())
     }
 }

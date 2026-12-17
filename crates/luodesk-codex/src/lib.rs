@@ -26,6 +26,7 @@ fn now() -> i64 {
 fn unavailable(e: impl std::fmt::Display) -> ApiError {
     ApiError::new(ErrorCode::AgentUnavailable, e.to_string())
 }
+const OVERSIZED: &str = "Codex RPC frame exceeds 8 MiB";
 type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<ApiResult<Value>>>>>;
 struct Outgoing {
     value: Value,
@@ -86,16 +87,23 @@ impl RpcClient {
                     }
                     Ok(_) if bytes.len() <= 8 * 1024 * 1024 => {
                         match serde_json::from_slice::<Value>(&bytes) {
-                            Ok(v) => {
+                            Ok(mut v) => {
                                 if v.get("method").is_none() {
                                     if let Some(id) = v["id"].as_u64()
                                         && let Some(sender) =
                                             read_pending.lock().expect("RPC lock").remove(&id)
                                     {
                                         let result = if let Some(e) = v.get("error") {
-                                            Err(unavailable(e))
+                                            if e["code"] == -32601 {
+                                                Err(ApiError::new(
+                                                    ErrorCode::CapabilityUnsupported,
+                                                    e.to_string(),
+                                                ))
+                                            } else {
+                                                Err(unavailable(e))
+                                            }
                                         } else {
-                                            Ok(v["result"].clone())
+                                            Ok(v["result"].take())
                                         };
                                         let _ = sender.send(result);
                                     }
@@ -110,8 +118,35 @@ impl RpcClient {
                         }
                     }
                     Ok(_) => {
-                        fail_pending(&read_pending, "RPC frame exceeds 8 MiB");
-                        break;
+                        // Drain only this line. Dropping the reader here used to
+                        // strand every later request until the desktop restarted.
+                        // Codex writes the numeric request id first on replies.
+                        let id = bytes
+                            .strip_prefix(br#"{"id":"#)
+                            .and_then(|rest| rest.split(|b| *b == b',').next())
+                            .and_then(|n| serde_json::from_slice::<u64>(n).ok());
+                        while !bytes.ends_with(b"\n") {
+                            bytes.clear();
+                            match tokio::io::AsyncReadExt::take(&mut reader, 64 * 1024)
+                                .read_until(b'\n', &mut bytes)
+                                .await
+                            {
+                                Ok(0) | Err(_) => {
+                                    fail_pending(&read_pending, "app-server closed stdout");
+                                    let _ = notifications
+                                        .send(json!({"method":"luodesk/disconnected"}));
+                                    return;
+                                }
+                                Ok(_) => {}
+                            }
+                        }
+                        if let Some(id) = id {
+                            if let Some(tx) = read_pending.lock().expect("RPC lock").remove(&id) {
+                                let _ = tx.send(Err(unavailable(OVERSIZED)));
+                            }
+                        } else {
+                            fail_pending(&read_pending, OVERSIZED);
+                        }
                     }
                     Err(e) => {
                         fail_pending(&read_pending, &e.to_string());
@@ -209,6 +244,34 @@ fn summary() -> AgentSummary {
         updated_at_ms: now(),
     }
 }
+// WindowsApps is normally not enumerable by a desktop user. Ask Windows for
+// the registered package, not the Electron launcher or the separate runtime.
+#[cfg(windows)]
+fn store_codex() -> Option<PathBuf> {
+    use std::os::windows::process::CommandExt;
+    let shell = PathBuf::from(std::env::var_os("SystemRoot")?)
+        .join("System32/WindowsPowerShell/v1.0/powershell.exe");
+    let output = std::process::Command::new(shell)
+        .creation_flags(0x0800_0000)
+        .args(["-NoProfile", "-NonInteractive", "-Command"])
+        .arg(concat!(
+            "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); ",
+            "Get-AppxPackage -Name OpenAI.Codex | Select-Object -ExpandProperty InstallLocation"
+        ))
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    String::from_utf8(output.stdout)
+        .ok()?
+        .lines()
+        .map(PathBuf::from)
+        .filter(|root| root.is_absolute())
+        .map(|root| root.join("app/resources/codex.exe"))
+        .find(|path| path.is_file())
+}
+
 pub fn locate_codex() -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("CODEX_BINARY")
         .map(PathBuf::from)
@@ -225,6 +288,13 @@ pub fn locate_codex() -> Option<PathBuf> {
         candidates.push(local.join("Programs/OpenAI/Codex/bin/codex.exe"));
         candidates.push(local.join("Programs/Codex/resources/codex.exe"));
         candidates.push(local.join("Microsoft/WindowsApps/codex.exe"));
+    }
+    if let Some(path) = candidates.drain(..).find(|path| path.is_file()) {
+        return Some(path);
+    }
+    #[cfg(windows)]
+    if let Some(path) = store_codex() {
+        return Some(path);
     }
     if let Some(program_files) = std::env::var_os("ProgramFiles") {
         let apps = PathBuf::from(program_files).join("WindowsApps");
@@ -262,9 +332,10 @@ impl CodexAdapter {
             _child: None,
         };
         let result = async {
-            let executable = locate_codex().ok_or_else(|| {
-                unavailable("codex executable not found in PATH or installation locations")
-            })?;
+            let executable = tokio::task::spawn_blocking(locate_codex)
+                .await
+                .map_err(unavailable)?
+                .ok_or_else(|| unavailable("找不到 Codex CLI，请安装 Codex 或设置 CODEX_BINARY 指向 CLI 可执行文件"))?;
             let mut cmd = Command::new(executable);
             cmd.arg("app-server")
                 .stdin(std::process::Stdio::piped())
@@ -639,6 +710,77 @@ fn tool(sid: &str, id: &str, name: &str, command: &str, status: ToolStatus) -> T
         },
     }
 }
+fn append_turn(
+    id: &str,
+    turn: &Value,
+    messages: &mut Vec<ChatMessage>,
+    tools: &mut Vec<ToolExecutionRecord>,
+) {
+    let stamp = turn["startedAt"].as_i64().unwrap_or(0).saturating_mul(1000);
+    for (index, item) in turn["items"].as_array().into_iter().flatten().enumerate() {
+        let item_id = item["id"]
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("{id}:{}:{index}", text(turn, "id")));
+        let (role, content) = match text(item, "type") {
+            "userMessage" => (
+                MessageRole::User,
+                item["content"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|part| part["text"].as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            ),
+            "agentMessage" => (
+                MessageRole::Assistant,
+                item["text"]
+                    .as_str()
+                    .or_else(|| item["content"].as_str())
+                    .unwrap_or_default()
+                    .to_owned(),
+            ),
+            "commandExecution" => {
+                let status = match text(item, "status") {
+                    "failed" => ToolStatus::Failed,
+                    "declined" => ToolStatus::Denied,
+                    "inProgress" => ToolStatus::Running,
+                    _ => ToolStatus::Succeeded,
+                };
+                let mut rec = tool(
+                    id,
+                    &item_id,
+                    "commandExecution",
+                    text(item, "command"),
+                    status,
+                );
+                rec.started_at_ms = stamp;
+                rec.finished_at_ms = turn["completedAt"].as_i64().map(|t| t.saturating_mul(1000));
+                rec.output_preview = item["aggregatedOutput"]
+                    .as_str()
+                    .map(|s| s.chars().take(600).collect());
+                tools.push(rec);
+                continue;
+            }
+            _ => continue,
+        };
+        if !content.trim().is_empty() {
+            messages.push(ChatMessage {
+                id: item_id,
+                session_id: id.into(),
+                agent_id: "codex".into(),
+                role,
+                content,
+                reasoning: None,
+                is_streaming: false,
+                created_at_ms: stamp,
+                updated_at_ms: stamp,
+            });
+        }
+    }
+}
+
 #[async_trait]
 impl AgentAdapter for CodexAdapter {
     fn summary(&self) -> AgentSummary {
@@ -650,7 +792,10 @@ impl AgentAdapter for CodexAdapter {
         loop {
             let result = self
                 .client()?
-                .request("thread/list", json!({"limit":100,"cursor":cursor}))
+                .request(
+                    "thread/list",
+                    json!({"limit":100,"cursor":cursor,"modelProviders":[]}),
+                )
                 .await?;
             sessions.extend(result["data"].as_array().into_iter().flatten().map(session));
             let next = result["nextCursor"].as_str().map(str::to_owned);
@@ -659,6 +804,9 @@ impl AgentAdapter for CodexAdapter {
             }
             cursor = next;
         }
+        sessions.sort_by_key(|s| std::cmp::Reverse(s.updated_at_ms));
+        let mut seen = std::collections::HashSet::new();
+        sessions.retain(|s| !s.id.is_empty() && seen.insert(s.id.clone()));
         Ok(sessions)
     }
     async fn create_session(&self, p: CreateSessionRequest) -> ApiResult<SessionSummary> {
@@ -767,93 +915,122 @@ impl AgentAdapter for CodexAdapter {
         Ok(())
     }
     async fn load_session_history(&self, id: &str) -> ApiResult<()> {
-        let Ok(rpc) = self.client() else {
-            return Ok(());
-        };
-        let existing_ids: std::collections::HashSet<String> = self
-            .state
-            .detail(id)
-            .map(|d| d.messages.into_iter().map(|m| m.id).collect())
-            .unwrap_or_default();
-        let Ok(resp) = rpc
-            .request("thread/read", json!({"threadId": id, "includeTurns": true}))
-            .await
-        else {
-            return Ok(());
-        };
-        let turns = resp["thread"]["turns"].as_array();
-        for (ti, turn) in turns.into_iter().flatten().enumerate() {
-            for (ii, item) in turn["items"].as_array().into_iter().flatten().enumerate() {
-                let kind = item["type"].as_str().unwrap_or_default();
-                let item_id = item["id"]
-                    .as_str()
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| format!("{id}:t{ti}:i{ii}"));
-                if existing_ids.contains(&item_id) {
-                    continue;
+        let rpc = self.client()?;
+        let mut messages = Vec::new();
+        let mut tools = Vec::new();
+        let mut cursor: Option<String> = None;
+        let mut seen = std::collections::HashSet::new();
+        loop {
+            // The tablet has a 15 s read timeout. Fetch tool output only for
+            // recent turns; older pages carry user questions and final replies.
+            let recent = cursor.is_none();
+            let mut params = json!({
+                "threadId":id, "cursor":cursor, "sortDirection":"desc",
+                "limit": if recent { 12 } else { 100 },
+                "itemsView": if recent { "full" } else { "summary" },
+            });
+            let page = match rpc.request("thread/turns/list", params.clone()).await {
+                Ok(page) => page,
+                // A single turn can contain huge command output or inline images.
+                // Ask for just the conversation on that page instead of losing it.
+                Err(e) if recent && e.message == OVERSIZED => {
+                    params["itemsView"] = json!("summary");
+                    rpc.request("thread/turns/list", params).await?
                 }
-                match kind {
-                    "userMessage" => {
-                        let content = item["content"]
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .filter_map(|c| c["text"].as_str())
-                            .collect::<Vec<_>>()
-                            .join("\n");
-                        let trimmed = content.trim();
-                        if !trimmed.is_empty() {
-                            self.state.message_delta(
-                                id,
-                                &item_id,
-                                MessageRole::User,
-                                trimmed,
-                                None,
-                                true,
-                            );
-                        }
+                Err(e) if recent && e.code == ErrorCode::CapabilityUnsupported => {
+                    let legacy = rpc
+                        .request("thread/read", json!({"threadId":id,"includeTurns":true}))
+                        .await?;
+                    let turns = legacy["thread"]["turns"]
+                        .as_array()
+                        .ok_or_else(|| unavailable("Codex 未返回有效的对话轮次"))?;
+                    for turn in turns {
+                        append_turn(id, turn, &mut messages, &mut tools);
                     }
-                    "agentMessage" => {
-                        let content = item["text"]
-                            .as_str()
-                            .or_else(|| item["content"].as_str())
-                            .unwrap_or_default()
-                            .trim();
-                        if !content.is_empty() {
-                            self.state.message_delta(
-                                id,
-                                &item_id,
-                                MessageRole::Assistant,
-                                content,
-                                None,
-                                true,
-                            );
-                        }
-                    }
-                    "commandExecution" => {
-                        let cmd = item["command"].as_str().unwrap_or_default();
-                        let status = match item["status"].as_str().unwrap_or_default() {
-                            "failed" => ToolStatus::Failed,
-                            "declined" => ToolStatus::Denied,
-                            "inProgress" => ToolStatus::Running,
-                            _ => ToolStatus::Succeeded,
-                        };
-                        let mut rec = tool(id, &item_id, "commandExecution", cmd, status);
-                        rec.output_preview = item["aggregatedOutput"]
-                            .as_str()
-                            .map(|s| s.chars().take(600).collect());
-                        self.state.tool(rec, None);
-                    }
-                    _ => {}
+                    break;
                 }
+                Err(e) => return Err(e),
+            };
+            let turns = page["data"]
+                .as_array()
+                .ok_or_else(|| unavailable("Codex 未返回有效的对话轮次"))?;
+            // Reverse turns, not individual items, to keep prompts before replies.
+            let mut older_messages = Vec::new();
+            let mut older_tools = Vec::new();
+            for turn in turns.iter().rev() {
+                append_turn(id, turn, &mut older_messages, &mut older_tools);
             }
+            older_messages.append(&mut messages);
+            older_tools.append(&mut tools);
+            messages = older_messages;
+            tools = older_tools;
+            let Some(next) = page["nextCursor"].as_str().filter(|s| !s.is_empty()) else {
+                break;
+            };
+            if !seen.insert(next.to_owned()) {
+                return Err(unavailable("Codex 返回重复的历史分页游标"));
+            }
+            cursor = Some(next.to_owned());
         }
-        Ok(())
+        self.state.merge_history(id, messages, tools)
     }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
+    #[tokio::test]
+    #[ignore = "requires the Microsoft Store edition of Codex"]
+    async fn installed_store_cli_responds() {
+        let cli = store_codex().expect("registered Codex CLI");
+        assert_eq!(locate_codex(), Some(cli));
+        let adapter = CodexAdapter::connect(StateStore::new("host".into())).await;
+        let status = adapter.summary();
+        assert_eq!(
+            status.connection_state,
+            AgentConnectionState::Connected,
+            "{:?}",
+            status.last_error
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires local Codex conversations; prints only counts and timing"]
+    async fn installed_codex_history() {
+        let state = StateStore::new("host".into());
+        let adapter = CodexAdapter::connect(state.clone()).await;
+        let sessions = adapter.list_sessions().await.unwrap();
+        let first = sessions.iter().min_by_key(|s| &s.id).unwrap();
+        for session in [first, &sessions[0]] {
+            state.upsert_session(session.clone());
+            let start = std::time::Instant::now();
+            tokio::time::timeout(
+                std::time::Duration::from_secs(15),
+                adapter.load_session_history(&session.id),
+            )
+            .await
+            .expect("tablet read timeout")
+            .unwrap();
+            let detail = state.detail(&session.id).unwrap();
+            let count = |role| {
+                detail
+                    .messages
+                    .iter()
+                    .filter(|m| m.role == role && !m.content.is_empty())
+                    .count()
+            };
+            let users = count(MessageRole::User);
+            let replies = count(MessageRole::Assistant);
+            println!(
+                "sessions={} users={users} replies={replies} tools={} elapsed={:?}",
+                sessions.len(),
+                detail.tools.len(),
+                start.elapsed()
+            );
+            assert!(users > 0 && replies > 0);
+        }
+    }
+
     #[tokio::test]
     async fn injected_rpc_correlates_and_receives_requests() {
         let (client, server) = tokio::io::duplex(65536);
@@ -884,6 +1061,61 @@ mod tests {
         assert_eq!(events.recv().await.unwrap()["id"], 99);
         task.await.unwrap();
     }
+    #[tokio::test]
+    async fn history_oversized_page_recovers_without_replaying_live_events() {
+        let (client, server) = tokio::io::duplex(65536);
+        let (cr, cw) = tokio::io::split(client);
+        let (sr, mut sw) = tokio::io::split(server);
+        let peer = tokio::spawn(async move {
+            let mut lines = BufReader::new(sr).lines();
+            while let Some(line) = lines.next_line().await.unwrap() {
+                let req: Value = serde_json::from_str(&line).unwrap();
+                let p = &req["params"];
+                let result = match text(&req, "method") {
+                    "initialize" => json!({}),
+                    "initialized" => continue,
+                    "thread/turns/list" if p["cursor"] == "more" => {
+                        assert_eq!(p["itemsView"], "summary");
+                        json!({"data":[{"id":"a","startedAt":1,"items":[{
+                            "id":"question","type":"userMessage","content":[{"text":"hello"}]
+                        }]}]})
+                    }
+                    "thread/turns/list" if p["itemsView"] == "full" => {
+                        json!({"data":[],"blob":"x".repeat(8*1024*1024+70000)})
+                    }
+                    "thread/turns/list" => {
+                        assert_eq!(p["itemsView"], "summary");
+                        assert_eq!(p["sortDirection"], "desc");
+                        json!({"data":[{"id":"b", "startedAt":2, "items":[
+                            {"id":"reply","type":"agentMessage","text":"answer"},
+                            {"id":"tool","type":"commandExecution","command":"example"}]}],"nextCursor":"more"})
+                    }
+                    other => panic!("unexpected request {other}"),
+                };
+                let response = json!({"id":req["id"],"result":result});
+                sw.write_all(format!("{response}\n").as_bytes())
+                    .await
+                    .unwrap();
+            }
+        });
+        let state = StateStore::new("host".into());
+        let adapter = CodexAdapter::from_io(state.clone(), cr, cw).await.unwrap();
+        state.upsert_session(session(&json!({"id":"a","updatedAt":1})));
+        state.upsert_session(session(&json!({"id":"z","updatedAt":2})));
+        let before = state.events.seq();
+        for _ in 0..2 {
+            adapter.load_session_history("a").await.unwrap();
+            let detail = state.detail("a").unwrap();
+            assert_eq!(detail.messages.len(), 2);
+            assert_eq!(detail.messages[0].content, "hello");
+            assert_eq!(detail.messages[1].content, "answer");
+            assert_eq!(detail.tools.len(), 1);
+            assert_eq!(state.events.seq(), before);
+            assert_eq!(state.snapshot().sessions[0].id, "z");
+        }
+        peer.abort();
+    }
+
     #[tokio::test]
     async fn eof_fails_pending() {
         let (a, b) = tokio::io::duplex(64);
